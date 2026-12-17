@@ -220,3 +220,70 @@ def compare(case_ids: tuple[str, ...], questions: tuple[str, ...], output: Path 
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(text, encoding="utf-8")
         click.echo(f"\nreport written to {output}")
+
+
+@cli.command()
+@click.option(
+    "--output",
+    type=click.Path(path_type=Path),
+    default=PROJECT_ROOT / "reports" / "evaluation_report.md",
+    show_default=True,
+)
+@click.option(
+    "--trace",
+    type=click.Path(path_type=Path),
+    default=PROJECT_ROOT / "artifacts" / "benchmark.json",
+    show_default=True,
+    help="Raw per-case JSON trace (git-ignored).",
+)
+@click.option("--skip-base-only", is_flag=True, help="Do not run the no-retrieval base-model system.")
+@click.option("--limit", type=int, default=None, help="Only run the first N cases (smoke test).")
+def benchmark(output: Path, trace: Path, skip_base_only: bool, limit: int | None) -> None:
+    """Run every system on the held-out cases and write the evaluation report."""
+    import json
+
+    from src.evaluation import BaseOnlySystem, run_benchmark
+    from src.generation import build_systems, model_generator
+    from src.reporting import ANALYSIS_FILE, render_benchmark
+    from src.training import METADATA_FILE
+
+    s = Settings.from_env()
+    try:
+        data = validate(s.knowledge_base_dir, s.training_file, s.evaluation_file)
+    except DataValidationError as exc:
+        raise click.ClickException(f"data validation failed:\n{exc}") from exc
+    cases = data.evaluation[:limit] if limit else data.evaluation
+
+    retriever = build_retriever(s.knowledge_base_dir, _embedder(s), s.top_k, s.min_score)
+    try:
+        systems = build_systems(s, retriever)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    base_only = None
+    if not skip_base_only:
+        # Reuse the baseline's base weights: same model, just no evidence.
+        base_only = BaseOnlySystem(systems[0].generate)
+
+    # Warm up embeddings and both models so the first case's latency is not a load cost.
+    retriever.retrieve("warm-up")
+    for system in systems:
+        system.generate("[refunds] warm-up", "warm-up?")
+
+    bench = run_benchmark(cases, retriever, systems, base_only, log=click.echo)
+
+    meta_path = s.adapter_path / METADATA_FILE
+    training = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+    analysis_path = output.parent / ANALYSIS_FILE
+    analysis = analysis_path.read_text(encoding="utf-8") if analysis_path.exists() else None
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_benchmark(s, bench, training, analysis), encoding="utf-8")
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_text(json.dumps(bench.to_json(), indent=2), encoding="utf-8")
+
+    for sm in bench.summaries.values():
+        click.echo(
+            f"{sm.system:16} coverage={sm.coverage:.3f} faithful={sm.faithfulness if sm.faithfulness is None else round(sm.faithfulness, 3)} "
+            f"style={sm.style:.3f} decision={sm.decision_accuracy:.3f} mean_latency={sm.latency_mean:.2f}s"
+        )
+    click.echo(f"report written to {output}; trace written to {trace}")

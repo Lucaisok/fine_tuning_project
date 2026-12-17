@@ -148,6 +148,28 @@ code .
 
 Select the Python interpreter in `.venv/` created by `uv sync`. Run the [reference solution commands](solution/README.md#run-the-reference-workflow) from the project root.
 
+## Running This Implementation
+
+The code lives in [src/](src/) and runs inside Docker, because PyTorch has no wheels for
+Intel Macs. Prefix each command with `docker compose run --rm app`:
+
+| command | what it does |
+|---|---|
+| `uv run python -m src inspect-data` | validate policies, training examples, and evaluation cases |
+| `uv run python -m src threshold` | score eval questions → [reports/threshold_analysis.md](reports/threshold_analysis.md) |
+| `uv run python -m src train` | train the LoRA adapter → `artifacts/`, [reports/training_run.md](reports/training_run.md) |
+| `uv run python -m src compare --case <id>` | baseline vs hybrid on the same evidence |
+| `uv run python -m src benchmark` | full held-out benchmark → [reports/evaluation_report.md](reports/evaluation_report.md) |
+| `uv run pytest -q tests` | contract and metric tests (no model download) |
+
+**Conclusion** ([full report](reports/evaluation_report.md)): with identical retrieval,
+the adapter takes released answers from 0/10 to 10/10 and coverage from 0.00 to 0.75.
+Most of that gain is citation formatting and evidence copying. The hybrid still releases
+one wrong answer and one empty one, and it answers both unsupported questions that slip
+past the retrieval threshold. Recommendation: **revise**: tighten the validator, add
+near-miss refusal examples, and compare against an untrained citation fix before
+committing to the adapter.
+
 ## Required Deliverables
 
 Your repository must include:
