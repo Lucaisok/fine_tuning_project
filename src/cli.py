@@ -154,22 +154,69 @@ def train(report: Path) -> None:
 @click.argument("question")
 @click.option("--no-adapter", is_flag=True, help="Generate with the unchanged base model instead.")
 def generate(question: str, no_adapter: bool) -> None:
-    """Reload the saved adapter and answer QUESTION from retrieved evidence."""
-    from src.prompts import format_evidence
-    from src.training import generate as run_generation
+    """Answer QUESTION through the shared pipeline (hybrid by default, baseline with --no-adapter)."""
+    from src.generation import AnswerPipeline, model_generator
     from src.training import load_generator
 
     s = Settings.from_env()
     retriever = build_retriever(s.knowledge_base_dir, _embedder(s), s.top_k, s.min_score)
-    result = retriever.retrieve(question)
-    if not result.supported:
-        click.echo(f"ABSTAIN: no evidence above MIN_SCORE={s.min_score}")
-        return
-    context = format_evidence((h.chunk.doc_id, h.chunk.text) for h in result.evidence)
     try:
         tokenizer, model = load_generator(s, use_adapter=not no_adapter)
     except FileNotFoundError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"model: {s.base_model} {'(base only)' if no_adapter else f'+ adapter {s.adapter_path}'}")
-    click.echo(f"evidence:\n{context}\n")
-    click.echo(run_generation(tokenizer, model, context, question, s.max_new_tokens))
+    name = "baseline-rag" if no_adapter else "hybrid-rag-lora"
+    result = AnswerPipeline(name, retriever, model_generator(tokenizer, model, s.max_new_tokens)).answer(question)
+    click.echo(f"system: {name} ({s.base_model}{'' if no_adapter else f' + adapter {s.adapter_path}'})")
+    click.echo(f"evidence: {', '.join(result.evidence_ids) or '-'} (top score {result.top_score:.3f})")
+    click.echo(f"status: {result.status.upper()}{f' — {result.reason}' if result.reason else ''}")
+    click.echo(f"\n{result.answer or result.customer_text}")
+
+
+@cli.command()
+@click.option("--case", "case_ids", multiple=True, help="Evaluation case ID to run (repeatable).")
+@click.option("--question", "questions", multiple=True, help="Free-text question to run (repeatable).")
+@click.option(
+    "--output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write a Markdown evidence report to this path.",
+)
+def compare(case_ids: tuple[str, ...], questions: tuple[str, ...], output: Path | None) -> None:
+    """Run baseline RAG and hybrid RAG + LoRA on the same questions and the same evidence."""
+    from src.generation import build_systems, compare as run_compare
+    from src.reporting import render_comparison
+
+    s = Settings.from_env()
+    data = validate(s.knowledge_base_dir, s.training_file, s.evaluation_file)
+    cases = {c.id: c for c in data.evaluation}
+    unknown = [c for c in case_ids if c not in cases]
+    if unknown:
+        raise click.ClickException(f"unknown case IDs: {', '.join(unknown)}")
+    items = [(cid, cases[cid].question, cases[cid].should_abstain) for cid in case_ids]
+    items += [(None, q, None) for q in questions]
+    if not items:
+        raise click.ClickException("give at least one --case or --question")
+
+    retriever = build_retriever(s.knowledge_base_dir, _embedder(s), s.top_k, s.min_score)
+    try:
+        systems = build_systems(s, retriever)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    runs = []
+    for case_id, question, should_abstain in items:
+        retrieval, results = run_compare(question, retriever, systems)
+        runs.append((case_id, should_abstain, retrieval, results))
+        click.echo(f"\n=== {case_id or 'question'}: {question}")
+        click.echo(f"evidence: {', '.join(results[0].evidence_ids) or '-'} (top {retrieval.top_score:.3f})")
+        for r in results:
+            reason = f" — {r.reason}" if r.reason else ""
+            click.echo(f"[{r.system}] {r.status.upper()}{reason} ({r.generation_seconds:.2f}s)")
+            if r.answer:
+                click.echo(f"    {r.answer}")
+
+    if output is not None:
+        text = render_comparison(s, runs)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        click.echo(f"\nreport written to {output}")
