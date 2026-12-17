@@ -126,3 +126,50 @@ def threshold(output: Path) -> None:
     output.write_text(text, encoding="utf-8")
     click.echo(text)
     click.echo(f"written to {output}")
+
+
+@cli.command()
+@click.option(
+    "--report",
+    type=click.Path(path_type=Path),
+    default=PROJECT_ROOT / "reports" / "training_run.md",
+    show_default=True,
+    help="Where to write the configuration and loss-history summary.",
+)
+def train(report: Path) -> None:
+    """Validate the data, then train and save the LoRA adapter."""
+    from src.training import train_adapter, write_training_report
+
+    s = Settings.from_env()
+    try:
+        data = validate(s.knowledge_base_dir, s.training_file, s.evaluation_file)
+    except DataValidationError as exc:
+        raise click.ClickException(f"data validation failed:\n{exc}") from exc
+    result = train_adapter(s, data.training, log=click.echo)
+    write_training_report(result, report)
+    click.echo(f"training report written to {report}")
+
+
+@cli.command()
+@click.argument("question")
+@click.option("--no-adapter", is_flag=True, help="Generate with the unchanged base model instead.")
+def generate(question: str, no_adapter: bool) -> None:
+    """Reload the saved adapter and answer QUESTION from retrieved evidence."""
+    from src.prompts import format_evidence
+    from src.training import generate as run_generation
+    from src.training import load_generator
+
+    s = Settings.from_env()
+    retriever = build_retriever(s.knowledge_base_dir, _embedder(s), s.top_k, s.min_score)
+    result = retriever.retrieve(question)
+    if not result.supported:
+        click.echo(f"ABSTAIN: no evidence above MIN_SCORE={s.min_score}")
+        return
+    context = format_evidence((h.chunk.doc_id, h.chunk.text) for h in result.evidence)
+    try:
+        tokenizer, model = load_generator(s, use_adapter=not no_adapter)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"model: {s.base_model} {'(base only)' if no_adapter else f'+ adapter {s.adapter_path}'}")
+    click.echo(f"evidence:\n{context}\n")
+    click.echo(run_generation(tokenizer, model, context, question, s.max_new_tokens))
