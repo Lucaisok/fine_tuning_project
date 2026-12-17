@@ -1,195 +1,129 @@
-# Fine-Tuning + RAG Project
+# Northstar Hybrid Support Assistant: RAG + LoRA
 
-Use this repository as a **template** for your hybrid language-model
-project. Build an assistant for the fictional Northstar customer-support team
-that retrieves current policy evidence and uses a locally trained LoRA adapter to produce concise,
-evidence-aware replies. Create pull requests in your own copy even if you are
-working alone, and use them to track your progress.
+A support assistant for the fictional Northstar team. It retrieves current policy
+evidence from approved Markdown sources and generates short, cited replies with a small
+local model. The project asks one question: **does a locally trained LoRA adapter improve
+on plain RAG enough to justify training and maintaining it?** Both systems run on the same
+held-out cases with the same retriever, prompt, and checks, so the adapter is the only
+difference.
 
-This assignment combines the earlier work on
-retrieval-augmented generation (RAG),
-vector search, and parameter-efficient fine-tuning.
-It follows the earlier strategy lesson by turning the selected hybrid pattern
-into an assessed implementation with a real local fine-tuning run and a
-measured comparison against a baseline RAG system.
+See [project-description.md](project-description.md) for the full brief.
 
-## Learning Objectives
-
-By the end of this repository, you should be able to:
-
-- Build a hybrid RAG + LoRA system with a real, locally trained adapter.
-- Benchmark the hybrid system against a baseline RAG pipeline on the same
-  held-out cases.
-- Separate retrieval quality from answer relevance, faithfulness, response
-  style, and abstention behavior.
-- Decide whether adaptation adds enough value to justify its training,
-  deployment, and maintenance cost.
-
-## Learning Path
+## Architecture
 
 ```mermaid
 flowchart LR
-    A["Policy sources"] --> B["Chunk, embed, and index"]
-    C["Training examples"] --> D["Train LoRA adapter"]
-    Q["Held-out question"] --> E["Retrieve current evidence"]
-    B --> E
-    E --> F["Baseline RAG"]
-    E --> G["Hybrid RAG + LoRA"]
-    D --> G
-    F --> H["Shared evaluation"]
-    G --> H
-    H --> I["Decision report"]
+    KB["data/knowledge_base/*.md"] --> CH["Chunk per paragraph<br/>(doc_id, title, position, text)"]
+    CH --> EMB["MiniLM embeddings"] --> QD[("Qdrant<br/>cosine")]
+    TR["data/training/*.jsonl"] --> LORA["PEFT LoRA training<br/>answer-token loss"] --> AD["artifacts/support-lora-adapter"]
+    Q["Question"] --> RET["Retrieve top-k=3"]
+    QD --> RET
+    RET --> TH{"top-1 ≥ MIN_SCORE?"}
+    TH -- no --> ABS["abstained"]
+    TH -- yes --> P["Shared prompt<br/>[source_id] evidence"]
+    P --> BASE["Baseline RAG<br/>SmolLM2-135M"]
+    P --> HYB["Hybrid RAG + LoRA<br/>SmolLM2-135M + adapter"]
+    AD --> HYB
+    BASE --> V{"Citation validator"}
+    HYB --> V
+    V --> OUT["answered / abstained / rejected"]
+    OUT --> EV["Benchmark on data/evaluation/cases.json"]
 ```
 
-| File / Folder | Description |
+| module | responsibility |
 |---|---|
-| [**Project Description**](project-description.md) | Scenario, milestones, deliverables, and acceptance checklist. |
+| [src/config.py](src/config.py) | settings from `.env`; pinned model revisions |
+| [src/data.py](src/data.py) | validation of policies, training examples, and eval cases, including train/eval separation |
+| [src/retrieval.py](src/retrieval.py) | paragraph chunking, Sentence-Transformers embeddings, Qdrant index, top-k + threshold |
+| [src/prompts.py](src/prompts.py) | the one prompt format used for training, baseline, and hybrid |
+| [src/training.py](src/training.py) | explicit PyTorch + PEFT LoRA loop; saves only the adapter; greedy generation |
+| [src/generation.py](src/generation.py) | shared answer pipeline and citation validator (`answered` / `abstained` / `rejected`) |
+| [src/evaluation.py](src/evaluation.py) | benchmark metrics: retrieval scored once, answers scored per system |
+| [src/reporting.py](src/reporting.py) | Markdown reports |
+| [src/cli.py](src/cli.py) | `python -m src <command>` |
 
-### Additional Folders and Files
+Key rules:
 
-| File / Folder | Description |
-|---|---|
-| [**data/knowledge_base**](data/knowledge_base/) | Approved support policies the assistant may cite. |
-| [**data/training**](data/training/) | Example support replies for training the LoRA adapter. |
-| [**data/evaluation**](data/evaluation/) | Labeled questions for benchmarking both systems. |
-| [**solution**](solution/README.md) | Runnable reference implementation and tests. Inspect after attempting the project. |
-| [**.env.example**](.env.example) | Local model and retrieval configuration template. |
-| [**pyproject.toml**](pyproject.toml) | Project configuration and dependencies. |
-| [**uv.lock**](uv.lock) | Dependency lock file. |
+- **Retrieval threshold:** if the best match scores below `MIN_SCORE`, the system abstains
+  without calling the model. Hits below the threshold are never shown to the model and
+  can't be cited.
+- **Citation validator:** an answer is released only if it cites at least one
+  `[source_id]` and every citation was in the evidence the model saw. A refusal phrase
+  makes it *abstained*; anything else is *rejected* and never shown to a customer.
 
 ## Setup
 
-Use [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.13.5 or newer
-and Python 3.13.17 or a newer 3.13 patch release, as defined in
-[`.python-version`](.python-version).
-
-> [!NOTE]
-> Throughout these steps, text in angle brackets like `<repo-name>` is a **placeholder**. Replace it, including the `< >` brackets, with your own value. For example, `cd <repo-name>` becomes `cd mle-finetuning-rag-project`.
-
-### 1. Create the Repository from the Template
-
-Click **Use this template** on GitHub.
-
-When creating the repository:
-
-- Set yourself as the **Owner**
-- Choose a repository name
-- Disable **Include all branches**
-- Click **Create repository**
-
-> [!IMPORTANT]
-> If you are working in pairs or groups, only **one person** should complete this step.
-
----
-
-### 2. Add Collaborators (Pairs/Groups Only)
-
-If working with teammates:
-
-1. Open the repository on GitHub
-2. Go to **Settings → Collaborators**
-3. Add your teammates as collaborators
-4. Share the repository link with your team
-
-Teammates should accept the invitation before continuing.
-
----
-
-### 3. Clone the Repository
-
-Copy the SSH URL from the **Code** button on GitHub, then run:
+PyTorch has no wheels for Intel Macs, so the project runs in Docker. The image installs
+the locked dependencies, the source is mounted at runtime, and Hugging Face downloads are
+cached in a named volume.
 
 ```bash
-git clone <copied-ssh-url>
+cp .env.example .env          # local defaults; no API key needed
+docker compose build
+docker compose run --rm app uv run python -m src --help
 ```
 
-The copied SSH URL will look like `git@github.com:<your-username>/<repo-name>.git`.
+On platforms with PyTorch wheels you can run `uv sync` and use the same commands without
+the `docker compose run --rm app` prefix.
 
----
+## Commands
 
-### 4. Move into the Project Folder and Install Dependencies
+Run each command with the `docker compose run --rm app` prefix.
 
-The command below installs all dependencies and creates a virtual environment in `.venv/`.
-
-```bash
-cd <repo-name>
-uv sync
-```
-
-The first training and evaluation runs download the configured public models from the [Hugging Face Hub](https://huggingface.co/docs/hub/index). The reference solution uses local Sentence Transformers embeddings, Qdrant local mode, and SmolLM2 with PEFT. The default base and embedding model revisions are pinned. Set `BASE_MODEL_REVISION` or `EMBEDDING_REVISION` explicitly when changing models. No hosted service or API key is required. Keep generated adapters, vector storage, and evaluation traces out of Git.
-
----
-
-### 5. Set Up Environment Variables
-
-Copy the default local model and retrieval settings:
-
-```bash
-cp .env.example .env
-```
-
-The reference solution runs locally without a hosted API key. Keep the default settings for your first run; `.env` lets you change them later.
-
-> [!CAUTION]
-> Never commit `.env`. It is git-ignored because environment files often hold secrets. Only `.env.example`, with placeholder or default values, belongs in the repository.
-
----
-
-### 6. Open the Repository in VS Code
-
-> [!NOTE]
-> Make sure you open VS Code from the project root so it automatically detects the environment created by `uv sync`.
-
-Launch VS Code in the project root folder:
-
-```bash
-code .
-```
-
-Select the Python interpreter in `.venv/` created by `uv sync`. Run the [reference solution commands](solution/README.md#run-the-reference-workflow) from the project root.
-
-## Running This Implementation
-
-The code lives in [src/](src/) and runs inside Docker, because PyTorch has no wheels for
-Intel Macs. Prefix each command with `docker compose run --rm app`:
-
-| command | what it does |
+| command | output |
 |---|---|
-| `uv run python -m src inspect-data` | validate policies, training examples, and evaluation cases |
-| `uv run python -m src threshold` | score eval questions → [reports/threshold_analysis.md](reports/threshold_analysis.md) |
-| `uv run python -m src train` | train the LoRA adapter → `artifacts/`, [reports/training_run.md](reports/training_run.md) |
-| `uv run python -m src compare --case <id>` | baseline vs hybrid on the same evidence |
-| `uv run python -m src benchmark` | full held-out benchmark → [reports/evaluation_report.md](reports/evaluation_report.md) |
-| `uv run pytest -q tests` | contract and metric tests (no model download) |
+| `uv run python -m src inspect-data` | data validation summary and warnings |
+| `uv run python -m src chunks` | sample chunks with source metadata |
+| `uv run python -m src retrieve "<question>"` | top-k hits and the abstention decision |
+| `uv run python -m src threshold` | [reports/threshold_analysis.md](reports/threshold_analysis.md) |
+| `uv run python -m src train` | adapter in `artifacts/` and [reports/training_run.md](reports/training_run.md) |
+| `uv run python -m src generate "<question>" [--no-adapter]` | one answer from the hybrid or baseline |
+| `uv run python -m src compare --case <id>` | baseline vs hybrid on identical evidence ([example](reports/comparable_systems.md)) |
+| `uv run python -m src benchmark` | [reports/evaluation_report.md](reports/evaluation_report.md) and `artifacts/benchmark.json` |
+| `uv run pytest -q tests` | tests; these use scripted generators and a hash embedder, so no model download |
 
-**Conclusion** ([full report](reports/evaluation_report.md)): with identical retrieval,
-the adapter takes released answers from 0/10 to 10/10 and coverage from 0.00 to 0.75.
-Most of that gain is citation formatting and evidence copying. The hybrid still releases
-one wrong answer and one empty one, and it answers both unsupported questions that slip
-past the retrieval threshold. Recommendation: **revise**: tighten the validator, add
-near-miss refusal examples, and compare against an untrained citation fix before
-committing to the adapter.
+Configuration is set in `.env` (see [.env.example](.env.example)): `TOP_K=3`,
+`MIN_SCORE=0.40`, `MAX_NEW_TOKENS=80`, and LoRA training at 8 epochs, lr 2e-4, seed 42.
+Generated adapters, vector storage, and traces stay under the git-ignored `artifacts/`.
 
-## Required Deliverables
+## Results
 
-Your repository must include:
+Fourteen held-out cases: 10 the policies can answer and 4 they can't. Every metric is a
+deterministic rule and needs no API key; the definitions are in the report.
 
-- reproducible policy ingestion, chunking, embedding, indexing, and retrieval,
-- a real local LoRA training command and saved adapter configuration,
-- baseline RAG and hybrid RAG + LoRA answer paths using the same retriever,
-- citation validation and abstention when evidence is unsupported,
-- evaluation code that reports retrieval quality separately from answer
-  relevance, faithfulness, style compliance, and decision accuracy,
-- `reports/evaluation_report.md` with a per-case comparison, failure analysis,
-  threshold decision, and prioritized next experiments,
-- tests covering data contracts, retrieval metadata, unsupported questions,
-  citations, and report generation,
-- a concise README explaining architecture, commands, and conclusions.
+| system | coverage | faithfulness | style | decision accuracy | answered / abstained / rejected | mean latency |
+|---|---|---|---|---|---|---|
+| base-only (no retrieval) | 0.05 | n/a | 0.59 | 0.79 | 13 / 1 / 0 | 4.3 s |
+| baseline RAG | 0.00 | 0.29 | 0.59 | 0.29 | 0 / 2 / 12 | 6.2 s |
+| hybrid RAG + LoRA | 0.75 | 0.86 | 0.80 | 0.86 | 12 / 2 / 0 | 5.6 s |
 
-## References & Further Reading
+Retrieval: recall@3 = MRR = 1.00. The threshold lets 2 of the 4 unsupported questions
+through, and no single threshold separates them on this set.
 
-- [Hugging Face Causal Language Modeling](https://huggingface.co/docs/transformers/tasks/language_modeling)
-- [Sentence Transformers Semantic Search](https://www.sbert.net/examples/sentence_transformer/applications/semantic-search/README.html)
+**Recommendation: revise the hybrid, don't ship it as-is.** The adapter takes released
+answers from 0/10 to 10/10, but most of the gain is citation formatting and copying the
+evidence: on drafts before the citation check, coverage rises only from 0.55 to 0.75.
+The hybrid still releases one wrong answer and one answer that is nothing but citation
+tags, and it confidently answers both unsupported questions that pass the threshold.
+Next steps, in order: tighten the validator, add training examples where the evidence is
+related but insufficient, add a second abstention signal, and compare against an untrained
+citation fix. The full analysis and the answers to the five submission questions are in
+[reports/evaluation_report.md](reports/evaluation_report.md).
+
+## Repository layout
+
+```text
+data/          knowledge_base/ (policies), training/ (LoRA examples), evaluation/ (held-out cases)
+src/           implementation (see Architecture)
+tests/         data contracts, retrieval metadata, abstention, citations, training, metrics, reports
+reports/       threshold, training, comparison and evaluation reports; analysis.md is hand-written
+solution/      the course's reference implementation, not used by src/
+artifacts/     git-ignored adapter and benchmark trace
+```
+
+## References
+
 - [Hugging Face PEFT LoRA guide](https://huggingface.co/docs/peft/developer_guides/lora)
-- [Qdrant Local Quickstart](https://qdrant.tech/documentation/quickstart/)
-- [Ragas Metrics](https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/)
+- [Sentence Transformers semantic search](https://www.sbert.net/examples/sentence_transformer/applications/semantic-search/README.html)
+- [Qdrant local quickstart](https://qdrant.tech/documentation/quickstart/)
+- [Ragas metrics](https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/)
