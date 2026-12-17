@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    working_dir: /app
+    volumes:
+      - .:/app
+      - hf-cache:/root/.cache/huggingface
+    stdin_open: true
+    tty: true
+
+volumes:
+  hf-cache:

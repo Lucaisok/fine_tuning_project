@@ -1,7 +1,7 @@
 [project]
 name = "mle-finetuning-rag-project"
 version = "0.1.0"
-requires-python = ">=3.13.17"
+requires-python = ">=3.13.14"
 dependencies = [
     "click>=8.5.0",
     "numpy>=2.5.4",
@@ -25,6 +25,16 @@ dev = [
 pythonpath = ["."]
 
 [tool.uv]
-required-version = ">=0.13.5"
+required-version = ">=0.11.26"
 # Apply certificate fixes without adding unused runtime packages.
 constraint-dependencies = ["certifi>=2026.10.19", "pip>=26.2.2"]
+
+# On Linux (incl. the Docker container) use CPU-only torch wheels instead of
+# the multi-GB CUDA build from PyPI. Other platforms keep PyPI.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
